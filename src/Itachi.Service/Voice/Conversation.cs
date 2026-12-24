@@ -19,18 +19,19 @@ public sealed class Conversation : IVoice, IDisposable
 {
     readonly Kernel k; readonly IMic _mic; readonly ISpeaker _out; readonly Whisper _asr; readonly LocalVoice _local; readonly WindowsVoice _last = new(); readonly string? _endpoint;
     Ears? _ears; LiveSession? _live; readonly BlockingCollection<float[]> _frames = new(400); CancellationTokenSource _turn = new(); CancellationTokenSource _say = new(); readonly SemaphoreSlim _mouth = new(1), _door = new(1); readonly Timer _tick;
-    DateTime _again; int _tries; DateTime _until, _rest, _wokeAt, _speechAt, _heardAt; string _said = "", _heard = "", _why = ""; volatile bool _wake, _wokenNow, _named, _replying, _busy, _gone; float _echo; Run _run = new(); readonly Continuity _thread = new(); readonly Queue<(string Stage, double Ms)> _lat = new(); long _levelAt;
+    DateTime _again; int _tries; DateTime _until, _rest, _wokeAt, _speechAt, _heardAt; string _said = "", _heard = "", _why = ""; volatile bool _wake, _wokenNow, _named, _replying, _busy, _gone; readonly ReplyGuard _guard = new(); volatile bool _allowInterrupt; Run _run = new(); readonly Continuity _thread = new(); readonly Queue<(string Stage, double Ms)> _lat = new(); long _levelAt;
     public Talk State { get; private set; } = Talk.Off; public string Provider => _live?.Open == true ? "gemini-live" : "local";
 
     public Conversation(Kernel kernel, IMic? mic = null, ISpeaker? speaker = null, string? endpoint = null)
     {
         k = kernel; _endpoint = endpoint; _mic = mic ?? new Mic(() => k.Settings.Get("voice.microphone")); var sp = speaker ?? new Speaker(() => k.Settings.Get("voice.speakers"), () => k.Settings.Flag("mute") ? 0 : k.Settings.Number("volume.voice", .9)); _out = sp; _asr = new(k.Settings); _local = new(k.Settings);
-        _mic.Heard += f => { if (!_frames.IsAddingCompleted) _frames.TryAdd(f); }; new Thread(Listening) { IsBackground = true, Name = "ears", Priority = ThreadPriority.AboveNormal }.Start(); _tick = new(_ => Tick(), null, 1000, 500);
+        _allowInterrupt = k.Settings.Flag("voice.headphones");
+        _mic.Heard += Capture; new Thread(Listening) { IsBackground = true, Name = "ears", Priority = ThreadPriority.AboveNormal }.Start(); _tick = new(_ => Tick(), null, 1000, 500);
         if (sp is Speaker s) s.Levelled += v => Level(v, true);
-        k.Events.Subscribe("settings.changed", e => { if (e.Payload.Str("key") is "voice.wake") Arm(); return Task.CompletedTask; });
+        k.Events.Subscribe("settings.changed", e => { if (e.Payload.Str("key") is "voice.wake") Arm(); else if (e.Payload.Str("key") == "voice.headphones") _allowInterrupt = k.Settings.Flag("voice.headphones"); return Task.CompletedTask; });
     }
 
-    public object Status() => new { state = State, provider = Provider, liveModel = _live?.Model, liveConnectMs = _live?.ConnectMs, fallback = _why.Length > 0 ? _why : null, microphone = _mic.Running ? _mic.Name : null, echoCancellation = _mic.Echo, wakeWord = _wake, recogniser = Whisper.Installed ? _asr.Running ? "running" : "ready" : "not installed", offlineVoice = _local.Available ? "kokoro" : "windows", latency = Latency() };
+    public object Status() => new { state = State, provider = Provider, liveModel = _live?.Model, liveConnectMs = _live?.ConnectMs, fallback = _why.Length > 0 ? _why : null, microphone = _mic.Running ? _mic.Name : null, echoCancellation = _mic.Echo, speakerProtection = !(_allowInterrupt && _out.Headphones), wakeWord = _wake, recogniser = Whisper.Installed ? _asr.Running ? "running" : "ready" : "not installed", offlineVoice = _local.Available ? "kokoro" : "windows", latency = Latency() };
     /// <summary>Medians and worst cases of what was really measured in this run.</summary>
     object Latency() { lock (_lat) return _lat.GroupBy(x => x.Stage).ToDictionary(g => g.Key, g => { var o = g.Select(x => x.Ms).Order().ToArray(); return new { n = o.Length, median = Math.Round(o[o.Length / 2]), p95 = Math.Round(o[Math.Min(o.Length - 1, (int)(o.Length * .95))]) }; }); }
     void Took(string stage, double ms) { lock (_lat) { _lat.Enqueue((stage, ms)); while (_lat.Count > 600) _lat.Dequeue(); } k.Events.Publish("voice.latency", new { stage, ms = Math.Round(ms), provider = Provider }); }
@@ -55,22 +56,49 @@ public sealed class Conversation : IVoice, IDisposable
     }
     readonly Lock _micGate = new(); // the first opening takes over a second, and the timer must not open it a second time meanwhile
     /// <summary>True if this call changed anything.</summary>
-    bool Mic_(bool on) { lock (_micGate) { if (on == _mic.Running) return false; if (on) { _ears ??= Make(); _ears.EnableWake(_wake); _ears.Reset(); _mic.Start(); } else { _mic.Stop(); } } k.Pipe.Broadcast("mic", new { open = _mic.Running }); return true; }
+    bool Mic_(bool on) { lock (_micGate) { if (_gone || on == _mic.Running) return false; if (on) { _ears ??= Make(); _ears.EnableWake(_wake); _ears.Reset(); _mic.Start(); } else { _mic.Stop(); } } k.Pipe.Broadcast("mic", new { open = _mic.Running }); return true; }
     Ears Make() { var e = new Ears(k.Settings.Get("voice.denoise", "auto") == "on", (float)k.Settings.Number("voice.pause", .55)); e.Started += Began; e.Paused += Guess; e.Resumed += () => { _early?.Cts.Cancel(); _early = null; }; e.Finished += Ended; e.Woken += Woke; return e; }
 
+    // A marker carries no samples. A slow consumer can never replay speaker audio
+    // after the output drains. No individual microphone samples are sent as silence.
+    void Capture(float[] samples)
+    {
+        if (_gone) return;
+        bool blocked = _guard.Suppress(Environment.TickCount64, _out.Playing, _out.Headphones, _allowInterrupt);
+        try { _frames.TryAdd(blocked ? Array.Empty<float>() : samples); }
+        catch (InvalidOperationException) when (_gone) { }
+    }
+
+    bool _guarded;
     void Listening()
     {
         foreach (var f in _frames.GetConsumingEnumerable())
             try
             {
+                if (_gone) break;
+                if (f.Length == 0)
+                {
+                    if (!_guarded)
+                    {
+                        _guarded = true;
+                        _past.Clear();
+                        _early?.Cts.Cancel();
+                        _early = null;
+                        _ears?.Reset();
+                        if (_open && _live is { Open: true } active)
+                            _ = active.EndAudio().ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                    }
+                    continue;
+                }
+                _guarded = false;
                 var rms = 0f; foreach (var x in f) rms += x * x; rms = MathF.Sqrt(rms / f.Length); Level(rms, false);
-                if (State == Talk.Speaking) _echo = Math.Max(_echo * .995f, _out.Level * .5f);
                 _past.Enqueue(f); while (_past.Count > 1.6 * Mic.Rate / Mic.Frame) _past.Dequeue();
                 _ears?.EnableWake(_wake); _ears?.Hear(f);
-                if (_live is { Open: true } l && State is not (Talk.Off or Talk.Waiting)) { var held = Interlocked.Exchange(ref _held, null) ?? []; if (held.Count == 0 || held[^1] != f) held.Add(f); foreach (var x in held) _ = l.Hear(x).ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted); }
+                if (_open && _live is { Open: true } l && State is not (Talk.Off or Talk.Waiting)) { var held = Interlocked.Exchange(ref _held, null) ?? []; if (held.Count == 0 || held[^1] != f) held.Add(f); foreach (var x in held) _ = l.Hear(x).ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted); }
                 else if (_held is { } h && (h.Count == 0 || h[^1] != f)) { h.Add(f); if (h.Count > 15 * Mic.Rate / Mic.Frame) h.RemoveAt(0); }
             }
             catch (Exception e) { Log.Error("ears", e); }
+        _ears?.Dispose();
     }
 
     // What was said from just before the name until the connection is ready. It stays in memory, and is sent only once the name has been heard.
@@ -79,26 +107,24 @@ public sealed class Conversation : IVoice, IDisposable
     void Woke()
     {
         // Music, a video or a fan can count as one long sentence, and people repeat a name that got no answer, so the name counts wherever it is heard.
-        // Only while ITACHI itself is talking out loud, with no echo cancelling, might it be hearing its own voice.
         if (State is Talk.Listening or Talk.Thinking || !_wake) return;
-        if (State == Talk.Speaking && !_mic.Echo && !k.Settings.Flag("voice.headphones") && DateTime.UtcNow - _speechAt > TimeSpan.FromSeconds(1.9)) { Log.Info("heard the name while talking; it may have been my own voice, so I carried on"); return; }
+        if (_out.Playing && !(_allowInterrupt && _out.Headphones)) return;
         if (k.Attention.Mode(k.Presence).Mode is (Quiet.Meeting or Quiet.Recording or Quiet.Privacy) and var quiet) { Log.Info($"heard the name, but {quiet} mode is on"); return; }
         Log.Info("heard the name"); _held = [.. _past]; _wokenNow = _named = true; _wokeAt = DateTime.UtcNow; if (State == Talk.Speaking) Hush(); Task.Run(Listen);
     }
     void Began()
     {
         _speechAt = DateTime.UtcNow; if (State == Talk.Thinking && _busy) { _turn.Cancel(); return; } if (State != Talk.Speaking) return;
-        // Without echo cancellation my own voice could trip this, so it takes a clearly louder one.
-        if (!_mic.Echo && !k.Settings.Flag("voice.headphones") && _out.Level > .02f) return;
+        if (_out.Playing && !(_allowInterrupt && _out.Headphones)) return;
         var w = Stopwatch.StartNew(); Hush(); Took("interrupt", w.Elapsed.TotalMilliseconds); Set(Talk.Listening); _until = DateTime.UtcNow.AddSeconds(9);
     }
     /// <summary>Starts recognising at the first short gap. If the sentence goes on, the guess is thrown away; if not, the wait was free.</summary>
-    void Guess(float[] s) { if (_live?.Open == true || State != Talk.Listening) return; var c = new CancellationTokenSource(); _early = (c, _asr.Read(s, c.Token)); _ = _early.Value.Text.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted); }
+    void Guess(float[] s) { if (!_open || !Whisper.Installed || _live?.Open == true || State != Talk.Listening) return; var c = new CancellationTokenSource(); _early = (c, _asr.Read(s, c.Token)); _ = _early.Value.Text.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted); }
     (CancellationTokenSource Cts, Task<Heard> Text)? _early;
 
     void Ended(float[] s)
     {
-        if (_live?.Open == true || State is not (Talk.Listening or Talk.Thinking)) { _early = null; return; } var g = _early; _early = null; _ = Task.Run(() => Turn(s, g?.Text));
+        if (!_open || !Whisper.Installed || _live?.Open == true || State is not (Talk.Listening or Talk.Thinking)) { _early = null; return; } var g = _early; _early = null; _ = Task.Run(() => Turn(s, g?.Text));
     }
 
     // ------------------------------------------------------------ starting and stopping
@@ -108,12 +134,21 @@ public sealed class Conversation : IVoice, IDisposable
         await _door.WaitAsync();
         try
         {
+            if (_gone) return;
             if (State == Talk.Speaking) Hush(); else if (State == Talk.Listening && !_wokenNow) { Rest(); return; }
             var woken = _wokenNow; _wokenNow = false; k.Guardian.Evaluate(new("speak", new { }, Origin.Owner, "voice", "listen")); k.Pipe.Broadcast("sound", new { name = woken ? "heard" : "listen" });
             try { Mic_(true); } catch (Exception e) when (e is InvalidOperationException or UnauthorizedAccessException or System.Runtime.InteropServices.COMException) { k.Show(new("notice", [new Notice(e.Message, "warn")], null, 8)); return; }
             _open = true; Set(Talk.Listening); _until = DateTime.UtcNow.AddSeconds(9); _said = _heard = "";
             _held ??= [];
             if (_live?.Open != true && Cloud && DateTime.UtcNow > _rest) await Live();
+            if (_live?.Open != true && !Whisper.Installed)
+            {
+                var hint = Cloud ? "Gemini Live is unavailable. Check Voice settings." :
+                    "Set up Gemini in Voice or install CPU speech recognition.";
+                k.Show(new("notice", [new Notice(hint + " You can still type commands.", "warn")], null, 9));
+                _held = null;
+                return;
+            }
             if (_live?.Open != true) _held = null;
             if (_live?.Open != true) { k.Local.Warm(); _ = Task.Run(async () => { try { await Task.WhenAll(_asr.Ready(), _local.Available ? Rehearse() : Task.CompletedTask); } catch (Exception e) { Log.Error("voice start", e); } }); }
         }
@@ -182,7 +217,10 @@ public sealed class Conversation : IVoice, IDisposable
             Reopen(); if (State == Talk.Listening && DateTime.UtcNow > _until) Rest();
             if (_live is { Open: true } l && State is Talk.Off or Talk.Waiting && DateTime.UtcNow > _until.AddSeconds(50)) { _live?.Close(); _live = null; } // a forgotten session would spend the free allowance
             if (State is Talk.Off or Talk.Waiting) { var idle = TimeSpan.FromMinutes(k.Settings.Number("voice.release", 6)); _asr.Trim(idle); _local.Trim(idle); }
-            if (_live is { Leaving: true } g && State is Talk.Listening && _ears?.Hearing != true) { g.Close(); _ = Task.Run(Live); }
+            if (_live is { Leaving: true } g && State is Talk.Listening && _ears?.Hearing != true)
+            {
+                if (Interlocked.CompareExchange(ref _live, null, g) == g) { g.Close(); _ = Recover(); }
+            }
         }
         catch (Exception e) { Log.Error("voice tick", e); }
     }
@@ -241,6 +279,36 @@ public sealed class Conversation : IVoice, IDisposable
 
     // ------------------------------------------------------------ Gemini Live
 
+    long _lastRecovery = -60000;
+    async Task Recover()
+    {
+        try
+        {
+            // One recovery per minute. Never replay pending commands or microphone history.
+            await Task.Delay(400);
+            await _door.WaitAsync();
+            try
+            {
+                if (_gone || !_open || _live != null) return;
+                long now = Environment.TickCount64;
+                if (Cloud && DateTime.UtcNow >= _rest && now - _lastRecovery >= 60000)
+                {
+                    _lastRecovery = now;
+                    await Live();
+                }
+                if (_gone || !_open || _live != null) return;
+                if (Whisper.Installed) { Set(Talk.Listening); await _asr.Ready(); }
+                else
+                {
+                    k.Show(new("notice", [new Notice("Live voice disconnected. Check Voice settings or type your request.", "warn")], null, 8));
+                    Rest();
+                }
+            }
+            finally { _door.Release(); }
+        }
+        catch (Exception e) { if (!_gone) Log.Error("voice reconnect", e); }
+    }
+
     async Task Live()
     {
         foreach (var model in new[] { k.Settings.Get("voice.model", "gemini-4-live"), k.Settings.Get("voice.model2", "gemini-live-1") })
@@ -262,9 +330,35 @@ public sealed class Conversation : IVoice, IDisposable
                 if (_tour != null) { Onward(); return; }
                 _ = _out.Drained().ContinueWith(_ => { if (State == Talk.Speaking && !_replying) Set(Talk.Listening); });
             };
-            l.Closed += e => { _why = e.Message; Log.Info("live voice ended: " + e.Message); if (e.Quota) _rest = DateTime.UtcNow.AddHours(1); _replying = false; if (_live == l) _live = null; if (State is Talk.Listening or Talk.Speaking or Talk.Thinking) { if (!e.Quota && l.CanResume) _ = Task.Run(Live); else { Set(Talk.Listening); _ = Task.Run(() => _asr.Ready()); } } };
-            try { await l.Connect(Persona(), tools, default); _live = l; _why = ""; return; }
-            catch (LiveClosed e) { Log.Info($"{model}: {e.Message}"); _why = e.Message; l.Dispose(); if (e.Quota) _rest = DateTime.UtcNow.AddMinutes(30); }
+            l.Closed += e =>
+            {
+                if (_gone || Interlocked.CompareExchange(ref _live, null, l) != l) return;
+                _why = e.Message;
+                if (e.Quota) _rest = DateTime.UtcNow.AddHours(1);
+                _replying = _calling = false;
+                _heard = _said = "";
+                _piece++;
+                _yes = null;
+                if (!_open) return;
+                Set(Talk.Listening);
+                _ = Recover();
+            };
+            try
+            {
+                await l.Connect(Persona(), tools, default);
+                if (_gone || !_open) { l.Dispose(); return; }
+                _live = l;
+                if (l.Open) { _why = ""; return; }
+                if (Interlocked.CompareExchange(ref _live, null, l) != l) return;
+                l.Dispose();
+            }
+            catch (LiveClosed e)
+            {
+                Log.Info($"{model}: {e.Message}");
+                _why = e.Message;
+                l.Dispose();
+                if (e.Quota) { _rest = DateTime.UtcNow.AddMinutes(30); break; }
+            }
         }
         _rest = _rest > DateTime.UtcNow ? _rest : DateTime.UtcNow.AddMinutes(2); // carry on locally and try again later
     }
@@ -311,5 +405,16 @@ public sealed class Conversation : IVoice, IDisposable
             """;
     }
 
-    public void Dispose() { _gone = true; _tick.Dispose(); _frames.CompleteAdding(); _live?.Dispose(); _mic.Dispose(); _out.Dispose(); _ears?.Dispose(); _asr.Dispose(); _local.Dispose(); }
+    public void Dispose()
+    {
+        _gone = true;
+        _tick.Dispose();
+        _mic.Heard -= Capture;
+        lock (_micGate) _mic.Dispose();
+        _frames.CompleteAdding();
+        _live?.Dispose();
+        _out.Dispose();
+        _asr.Dispose();
+        _local.Dispose();
+    }
 }

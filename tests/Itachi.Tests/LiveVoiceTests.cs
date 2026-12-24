@@ -35,7 +35,55 @@ sealed class FakeGemini : IDisposable
     public void Dispose() => _l.Close();
 }
 sealed class FakeMic : IMic { public event Action<float[]>? Heard; public bool Running { get; private set; } public bool Echo => true; public string Name => "test"; public bool Missing; public int Tries, Slow; public void Start() { Interlocked.Increment(ref Tries); Thread.Sleep(Slow); if (Missing) throw new System.Runtime.InteropServices.COMException("no device"); Running = true; } public void Stop() => Running = false; public void Drop() => Running = false; public void Feed(float[] f) => Heard?.Invoke(f); public void Dispose() { } }
-sealed class FakeSpeaker : ISpeaker { public int Samples, Cuts; TaskCompletionSource _d = new(); public bool Playing => !_d.Task.IsCompleted && Samples > 0; public float Level => 0; public void Play(float[] s) => Samples += s.Length; public void Cut() { Cuts++; Finish(); } public void Finish() { _d.TrySetResult(); _d = new(); } public Task Drained() => _d.Task; public void Dispose() { } }
+sealed class FakeSpeaker : ISpeaker { public int Samples, Cuts; TaskCompletionSource _d = new(); public bool Playing { get; private set; } public float Level => 0; public void Play(float[] s) { Playing = true; Samples += s.Length; } public void Cut() { Cuts++; Finish(); } public void Finish() { Playing = false; _d.TrySetResult(); _d = new(); } public Task Drained() => _d.Task; public void Dispose() { } }
+
+[CollectionDefinition("ModelPaths", DisableParallelization = true)]
+public class ModelPathsCollection { }
+
+[Collection("ModelPaths")]
+public class ReplyGuardTests
+{
+    [Theory]
+    [InlineData(false, false, true)]
+    [InlineData(false, true, true)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, false)]
+    public void Only_opted_in_headphones_allow_interruptions(bool headset, bool enabled, bool expected)
+    {
+        var gate = new ReplyGuard();
+        Assert.False(gate.Suppress(0, false, headset, enabled));
+        Assert.Equal(expected, gate.Suppress(32, true, headset, enabled));
+    }
+
+    [Fact] public void Unplugging_headphones_blocks_echo_and_allows_a_follow_up()
+    {
+        var gate = new ReplyGuard();
+        Assert.False(gate.Suppress(0, true, true, true));
+        Assert.True(gate.Suppress(32, true, false, true));
+        Assert.True(gate.Suppress(320, false, false, true));
+        Assert.True(gate.Suppress(352, true, false, true));
+        Assert.True(gate.Suppress(352 + ReplyGuard.TailMs - 1, false, true, true));
+        Assert.False(gate.Suppress(352 + ReplyGuard.TailMs, false, true, true));
+    }
+
+    [Fact] public void Cpu_hearing_requires_both_the_model_and_its_own_server()
+    {
+        var dir = Directory.CreateTempSubdirectory();
+        var old = Paths.Models;
+        try
+        {
+            Paths.Models = dir.FullName;
+            Assert.False(Whisper.Installed);
+            Directory.CreateDirectory(Path.Combine(Paths.Models, "asr"));
+            File.WriteAllText(Path.Combine(Paths.Models, "asr", "ggml-base.bin"), "");
+            Assert.False(Whisper.Installed);
+            var target = Directory.CreateDirectory(Path.Combine(Paths.Models, "bin", "whisper-cpu", "Release"));
+            File.WriteAllText(Path.Combine(target.FullName, "whisper-server.exe"), "");
+            Assert.True(Whisper.Installed);
+        }
+        finally { Paths.Models = old; dir.Delete(true); }
+    }
+}
 
 public class LiveVoiceTests : IDisposable
 {
@@ -137,6 +185,29 @@ public class LiveVoiceTests : IDisposable
     [Fact] public async Task Closing_words_end_the_conversation()
     {
         g.Script = async (w, _) => { await FakeGemini.Send(w, Heard("बंद हो जा")); await FakeGemini.Send(w, Over); }; await v.Listen(); await Until(() => v.State is Talk.Off or Talk.Waiting, "it rests");
+    }
+
+    [Fact] public async Task Speaker_echo_never_goes_to_Gemini_even_if_Windows_reports_AEC()
+    {
+        bool Sent(string prop) => g.Any(m => m.TryGetProperty("realtimeInput", out var r) && r.TryGetProperty(prop, out _));
+        g.Script = async (w, _) => await FakeGemini.Send(w, FakeGemini.Sound());
+        await v.Listen();
+        await Until(() => _out.Playing, "playback");
+        _mic.Feed(Enumerable.Repeat(0.8f, 512).ToArray());
+        await Until(() => Sent("audioStreamEnd"), "input paused");
+        _out.Finish();
+        _mic.Feed(new float[512]);
+        await Task.Delay(ReplyGuard.TailMs + 80);
+        Assert.False(Sent("audio"));
+        _mic.Feed(new float[512]);
+        await Until(() => Sent("audio"), "next turn accepted");
+    }
+
+    [Fact] public async Task A_dropped_session_without_a_handle_retries_once()
+    {
+        g.Script = async (w, n) => { if (n == 1) { await Task.Delay(100); await w.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "network", default); } };
+        await v.Listen();
+        await Until(() => g.Connections == 2 && v.Provider == "gemini-live", "fresh connection");
     }
 
     [Fact] public async Task A_dropped_session_resumes_with_its_handle()

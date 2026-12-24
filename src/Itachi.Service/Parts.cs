@@ -29,6 +29,11 @@ public sealed class Parts(HttpClient? http = null, Download[]? list = null)
     public static readonly Download[] Standard =
     [
         new("voice", "Offline voice", "Speaks English and Hindi without the internet. Runs on the processor.", "", [new(GH + "/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-multi-lang-v1_0.tar.bz2", 349886476, "60703707bc05ccd48d60e1eb723f38b07d6e474795a0b6a588d7220400e0f7a4", "audio", "audio/kokoro-multi-lang-v1_0/model.onnx")]),
+        new("hearing.cpu", "CPU speech recognition", "Recognizes voice commands on this PC without an NVIDIA card.", "Uses Whisper Base.",
+        [
+            new(HF + "/ggerganov/whisper.cpp/resolve/main/ggml-base.bin", 147951465, "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe", "asr/ggml-base.bin"),
+            new(GH + "/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip", 9168428, "ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b", "bin/whisper-cpu", "bin/whisper-cpu/Release/whisper-server.exe"),
+        ]),
         new("hearing", "Offline hearing", "Understands speech without the internet, and makes subtitles.", "An NVIDIA card with 4 GB.",
         [
             new(HF + "/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin", 574041195, "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2", "asr/ggml-large-v3-turbo-q5_0.bin"),
@@ -90,8 +95,18 @@ public sealed class Parts(HttpClient? http = null, Download[]? list = null)
         var name = Path.GetFileName(new Uri(p.Url).LocalPath); var temp = Full(Path.Combine("tmp", name + ".part")); Directory.CreateDirectory(Path.GetDirectoryName(temp)!); long before; lock (_gate) { _doing = "Downloading"; before = _got; } Exception? last = null;
         for (int i = 0; i < 6; i++)
         {
+            lock (_gate) _doing = i == 0 ? "Downloading" : $"Downloading (attempt {i + 1}/6)";
             try { await Fetch(p, temp, before, c); last = null; break; }
-            catch (Exception e) when (!c.IsCancellationRequested && e is HttpRequestException { StatusCode: null or >= HttpStatusCode.InternalServerError or HttpStatusCode.TooManyRequests } or IOException { HResult: not DiskFull } or OperationCanceledException) { if (c.IsCancellationRequested) throw; last = e; await Task.Delay(TimeSpan.FromSeconds(Math.Min(20, 1 << i)), c); }
+            catch (Exception e) when (!c.IsCancellationRequested &&
+                (e is HttpRequestException { StatusCode: null or >= HttpStatusCode.InternalServerError or HttpStatusCode.TooManyRequests or HttpStatusCode.RequestTimeout }
+                or IOException { HResult: not DiskFull } or OperationCanceledException))
+            {
+                last = e;
+                if (i == 5) break;
+                var seconds = 1 << i;
+                lock (_gate) _doing = $"Connection interrupted. Retrying in {seconds}s";
+                await Task.Delay(TimeSpan.FromSeconds(seconds), c);
+            }
         }
         if (last != null) throw last is OperationCanceledException ? new TimeoutException("The server stopped sending.") : last; lock (_gate) _doing = "Checking";
         string sum; await using (var f = File.OpenRead(temp)) sum = Convert.ToHexStringLower(await SHA256.HashDataAsync(f, c));
@@ -105,7 +120,19 @@ public sealed class Parts(HttpClient? http = null, Download[]? list = null)
     {
         var have = File.Exists(temp) ? new FileInfo(temp).Length : 0; if (have > p.Size) { File.Delete(temp); have = 0; } if (have == p.Size) { lock (_gate) _got = before + have; return; }
         using var q = new HttpRequestMessage(HttpMethod.Get, p.Url); if (have > 0) q.Headers.Range = new RangeHeaderValue(have, null);
-        using var r = await _http.SendAsync(q, HttpCompletionOption.ResponseHeadersRead, c); r.EnsureSuccessStatusCode(); if (r.StatusCode != HttpStatusCode.PartialContent) have = 0; // the server starts over, so do we
+        using var headers = CancellationTokenSource.CreateLinkedTokenSource(c);
+        headers.CancelAfter(TimeSpan.FromSeconds(45));
+        using var r = await _http.SendAsync(q, HttpCompletionOption.ResponseHeadersRead, headers.Token);
+        if (have > 0 && (r.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable ||
+            (r.StatusCode == HttpStatusCode.PartialContent && r.Content.Headers.ContentRange is { } range && range.From != have)))
+        {
+            File.Delete(temp);
+            lock (_gate) _got = before;
+            throw new IOException("The server refused the saved position. Restarting this file.");
+        }
+        r.EnsureSuccessStatusCode();
+        if (r.StatusCode != HttpStatusCode.PartialContent) have = 0;
+        lock (_gate) _got = before + have;
         await using var s = await r.Content.ReadAsStreamAsync(c); await using var f = new FileStream(temp, have > 0 ? FileMode.Append : FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20); var b = new byte[1 << 18];
         while (true)
         {

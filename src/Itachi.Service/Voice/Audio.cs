@@ -29,14 +29,31 @@ static class Wasapi
     [ComImport, Guid("4460B3AE-4B44-4527-8676-7548A8ACD260"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] interface IEffects { void Reg(); void Unreg(); [PreserveSig] int Get(out nint e, out uint n); }
 
     public const uint Event = 0x40000, Convert = 0x80000000 | 0x08000000, Loopback = 0x20000;
-    static IDevice Device(int flow, string? id) { var e = (IEnumerator)new Enumerator(); IDevice d; var r = id is { Length: > 0 } ? e.GetDevice(id, out d) : e.GetDefault(flow, 2, out d); if (id is { Length: > 0 } && (r != 0 || d.GetState(out var st) != 0 || st != 1)) r = e.GetDefault(flow, 2, out d); /* the chosen one is unplugged */ if (r != 0) throw new InvalidOperationException(flow == 1 ? "No microphone is available." : "No speakers are available."); return d; }
+    static IDevice Device(int flow, string? id) { var e = (IEnumerator)new Enumerator(); IDevice d; var r = id is { Length: > 0 } ? e.GetDevice(id, out d) : e.GetDefault(flow, flow == 0 ? 1 : 2, out d); if (id is { Length: > 0 } && (r != 0 || d.GetState(out var st) != 0 || st != 1)) r = e.GetDefault(flow, flow == 0 ? 1 : 2, out d); /* the chosen one is unplugged */ if (r != 0) throw new InvalidOperationException(flow == 1 ? "No microphone is available." : "No speakers are available."); return d; }
 
-    public static (IClient Client, string Name) Open(int flow, int rate, int ms, string? id = null, uint extra = 0)
+    // Follow the Windows multimedia output. Keep communications routing for capture.
+    public static string Route(int flow, string? id)
     {
-        var d = Device(flow, id); var iid = typeof(IClient).GUID; Marshal.ThrowExceptionForHR(d.Activate(ref iid, 23, 0, out var o)); var c = (IClient)o;
+        Marshal.ThrowExceptionForHR(Device(flow, id).GetId(out var route));
+        return route;
+    }
+
+    static bool Headset(IDevice d)
+    {
+        // PKEY_AudioEndpoint_FormFactor, VT_UI4. Unknown routes need protection.
+        var key = new Key { Fmt = new("1da5d803-d492-4edd-8c23-e0c0ffee7f0e"), Pid = 0 };
+        return d.OpenStore(0, out var store) == 0 && store.Get(ref key, out var v) == 0
+            && v.Vt == 19 && (int)v.P is 3 or 5;
+    }
+
+    public static (IClient Client, string Name, string RouteId, bool Private) Open(int flow, int rate, int ms, string? id = null, uint extra = 0)
+    {
+        var d = Device(flow, id);
+        Marshal.ThrowExceptionForHR(d.GetId(out var route));
+        var iid = typeof(IClient).GUID; Marshal.ThrowExceptionForHR(d.Activate(ref iid, 23, 0, out var o)); var c = (IClient)o;
         // The communications category is what makes Windows run echo cancellation and noise removal on this stream.
         if (extra == 0) { var p = new Props { Size = (uint)Marshal.SizeOf<Props>(), Category = 3 }; c.SetProps(ref p); }
-        var f = Pcm16(rate); var h = c.Initialize(0, Event * (extra == 0 ? 1u : 0u) | Convert | extra, ms * 10_000L, 0, ref f, 0); if (h == unchecked((int)0x80070005)) throw new UnauthorizedAccessException("Windows is blocking the microphone. Allow desktop apps in Settings, Privacy, Microphone."); Marshal.ThrowExceptionForHR(h); return (c, Name(d));
+        var f = Pcm16(rate); var h = c.Initialize(0, Event * (extra == 0 ? 1u : 0u) | Convert | extra, ms * 10_000L, 0, ref f, 0); if (h == unchecked((int)0x80070005)) throw new UnauthorizedAccessException("Windows is blocking the microphone. Allow desktop apps in Settings, Privacy, Microphone."); Marshal.ThrowExceptionForHR(h); return (c, Name(d), route, flow == 0 && Headset(d));
     }
     static string Name(IDevice d) { if (d.OpenStore(0, out var s) != 0) return "unknown"; var k = new Key { Fmt = new("a45c254e-df1c-4efd-8020-67d146a850e0"), Pid = 14 }; return s.Get(ref k, out var v) == 0 && v.Vt == 31 ? Marshal.PtrToStringUni(v.P) ?? "unknown" : "unknown"; }
     public static T Service<T>(IClient c) { var iid = typeof(T).GUID; Marshal.ThrowExceptionForHR(c.GetService(ref iid, out var o)); return (T)o; }
@@ -77,11 +94,22 @@ public sealed class Mic(Func<string?> device) : IMic
         {
             try
             {
-                var (c, name) = Wasapi.Open(1, Rate, 100, device()); Name = name; using var ev = new AutoResetEvent(false); c.SetEvent(ev.SafeWaitHandle.DangerousGetHandle()); var cap = Wasapi.Service<Wasapi.ICapture>(c); Marshal.ThrowExceptionForHR(c.Start()); (Echo, Noise) = Wasapi.Effects(c); ready.TrySetResult();
-                var f = new float[Frame]; int n = 0; var raw = new short[8192];
+                var (c, name, route, _) = Wasapi.Open(1, Rate, 100, device()); Name = name; using var ev = new AutoResetEvent(false); c.SetEvent(ev.SafeWaitHandle.DangerousGetHandle()); var cap = Wasapi.Service<Wasapi.ICapture>(c); Marshal.ThrowExceptionForHR(c.Start()); (Echo, Noise) = Wasapi.Effects(c); ready.TrySetResult();
+                var f = new float[Frame]; int n = 0; var raw = new short[8192]; long checkAt = Environment.TickCount64 + 1200;
                 while (_run)
                 {
                     ev.WaitOne(200);
+                    if (_run && Environment.TickCount64 >= checkAt)
+                    {
+                        checkAt = Environment.TickCount64 + 1200;
+                        if (!StringComparer.OrdinalIgnoreCase.Equals(route, Wasapi.Route(1, device())))
+                        {
+                            // Let Conversation.Reopen re-check whether capture is still wanted.
+                            c.Stop();
+                            _run = false;
+                            return;
+                        }
+                    }
                     while (_run && cap.Next(out var left) == 0 && left > 0)
                     {
                         if (cap.Get(out var p, out var k, out var flags, out _, out _) != 0) break; if (raw.Length < k) raw = new short[k]; if ((flags & 2) != 0) Array.Clear(raw, 0, (int)k); else Marshal.Copy(p, raw, 0, (int)k); cap.Release(k);
@@ -98,7 +126,19 @@ public sealed class Mic(Func<string?> device) : IMic
     public void Dispose() => Stop();
 }
 
-public interface ISpeaker : IDisposable { void Play(float[] samples); void Cut(); Task Drained(); bool Playing { get; } float Level { get; }
+// Called on the capture thread, before any buffering, wake detection or cloud upload.
+internal sealed class ReplyGuard
+{
+    internal const int TailMs = 384;
+    long _until = long.MinValue;
+    internal bool Suppress(long now, bool playing, bool headset, bool allowInterrupt)
+    {
+        if (playing && !(headset && allowInterrupt)) _until = now + TailMs;
+        return now < _until;
+    }
+}
+
+public interface ISpeaker : IDisposable { bool Headphones => false; void Play(float[] samples); void Cut(); Task Drained(); bool Playing { get; } float Level { get; }
     /// <summary>Seconds of speech still waiting to be heard.</summary>
     double Queued => 0; }
 
@@ -118,22 +158,97 @@ public sealed class Speaker(Func<string?> device, Func<double> volume) : ISpeake
     /// <summary>Drops everything queued, with a very short fade so it doesn't click.</summary>
     public void Cut() { lock (_gate) { if (_q.Count > 240) { var head = _q.Take(240).ToArray(); _q.Clear(); for (int i = 0; i < 240; i++) _q.Enqueue(head[i] * (1 - i / 240f)); } } }
 
+    volatile bool _headphones;
+    public bool Headphones => _headphones;
+
     void Loop()
     {
+        int retries = 0;
+        while (true)
+        {
+            try
+            {
+                if (Render()) return;
+                _headphones = false;
+                retries = 0; // A deliberate endpoint change, queued speech is still valid.
+            }
+            catch (Exception e)
+            {
+                _headphones = false;
+                Level = 0;
+                if ((e is COMException or InvalidOperationException) && ++retries <= 3)
+                {
+                    Thread.Sleep(120 * retries);
+                    continue;
+                }
+                Log.Error("speaker", e);
+                lock (_gate) { _run = false; _q.Clear(); _drained.TrySetResult(); }
+                return;
+            }
+        }
+    }
+
+    bool Render()
+    {
+        var (c, _, route, headphones) = Wasapi.Open(0, Rate, 60, device());
+        using var ev = new AutoResetEvent(false);
+        Marshal.ThrowExceptionForHR(c.SetEvent(ev.SafeWaitHandle.DangerousGetHandle()));
+        Marshal.ThrowExceptionForHR(c.GetBufferSize(out var size));
+        var render = Wasapi.Service<Wasapi.IRender>(c);
+        var buf = new short[size];
+        float duck = 1;
+        int quiet = 0;
+        long checkAt = Environment.TickCount64 + 350;
+        Marshal.ThrowExceptionForHR(c.Start());
+        _headphones = headphones;
         try
         {
-            var (c, _) = Wasapi.Open(0, Rate, 60, device()); using var ev = new AutoResetEvent(false); c.SetEvent(ev.SafeWaitHandle.DangerousGetHandle()); c.GetBufferSize(out var size); var r = Wasapi.Service<Wasapi.IRender>(c); Marshal.ThrowExceptionForHR(c.Start()); var quiet = 0; var buf = new short[size]; float duck = 1;
             while (true)
             {
-                ev.WaitOne(100); c.GetPadding(out var used); var n = (int)(size - used); if (n <= 0) continue; double e = 0; int got = 0; var v = (float)Math.Clamp(volume(), 0, 1);
-                lock (_gate) { for (; got < n && _q.Count > 0; got++) { duck += ((Duck ? .25f : 1) - duck) * .002f; var x = _q.Dequeue() * v * duck; e += x * x; buf[got] = (short)(Math.Clamp(x, -1, 1) * 32767); } if (got == 0 && quiet >= size && !_drained.Task.IsCompleted) _drained.TrySetResult(); }
-                Array.Clear(buf, got, n - got); if (r.Get((uint)n, out var p) != 0) throw new COMException("The speakers went away."); Marshal.Copy(buf, 0, p, n); r.Release((uint)n, 0);
-                Level = got > 0 ? (float)Math.Sqrt(e / got) : 0; Levelled?.Invoke(Level); quiet = got > 0 ? 0 : quiet + n;
-                if (quiet > Rate * 4) { lock (_gate) if (_q.Count == 0) { _run = false; break; } } // no silent stream is left open
+                ev.WaitOne(100);
+                if (Environment.TickCount64 >= checkAt)
+                {
+                    checkAt = Environment.TickCount64 + 350;
+                    if (!StringComparer.OrdinalIgnoreCase.Equals(route, Wasapi.Route(0, device())))
+                        return false;
+                }
+                Marshal.ThrowExceptionForHR(c.GetPadding(out var used));
+                var n = (int)(size - used);
+                if (n <= 0) continue;
+                double energy = 0;
+                int got = 0;
+                var v = (float)Math.Clamp(volume(), 0, 1);
+                Marshal.ThrowExceptionForHR(render.Get((uint)n, out var p));
+                lock (_gate)
+                {
+                    for (; got < n && _q.Count > 0; got++)
+                    {
+                        duck += ((Duck ? .25f : 1) - duck) * .002f;
+                        var x = _q.Dequeue() * v * duck;
+                        energy += x * x;
+                        buf[got] = (short)(Math.Clamp(x, -1, 1) * 32767);
+                    }
+                    if (got == 0 && quiet >= size) _drained.TrySetResult();
+                }
+                Array.Clear(buf, got, n - got);
+                Marshal.Copy(buf, 0, p, n);
+                Marshal.ThrowExceptionForHR(render.Release((uint)n, 0));
+                Level = got > 0 ? (float)Math.Sqrt(energy / got) : 0;
+                Levelled?.Invoke(Level);
+                quiet = got > 0 ? 0 : quiet + n;
+                if (quiet > Rate * 4)
+                {
+                    lock (_gate)
+                    {
+                        if (_q.Count > 0) continue;
+                        _headphones = false;
+                        _run = false;
+                        return true;
+                    }
+                }
             }
-            c.Stop();
         }
-        catch (Exception e) { Log.Error("speaker", e); lock (_gate) { _run = false; _q.Clear(); _drained.TrySetResult(); } Level = 0; }
+        finally { c.Stop(); }
     }
     public void Dispose() => Cut();
 }

@@ -71,19 +71,21 @@ public sealed class Ears : IDisposable
         if (_from < 0 && _past.Count > Mic.Rate * 2) _past.RemoveRange(0, _past.Count - Mic.Rate); _was = now;
     }
     float[] Cut() => [.. _past.Skip(_from).SkipLast(Math.Max(0, _quiet - Mic.Rate * 15 / 100))];
-    public void Reset() { _vad.Reset(); _hot = _quiet = 0; _was = false; _from = -1; _keep.Clear(); _past.Clear(); }
+    public void Reset() { if (_wake != null) _spot?.Reset(_wake); _vad.Reset(); _hot = _quiet = 0; _was = false; _from = -1; _keep.Clear(); _past.Clear(); }
     public bool Hearing => _was;
     public void Dispose() { _vad.Dispose(); _clean?.Dispose(); _wake?.Dispose(); _spot?.Dispose(); }
 }
 
 public sealed record Heard(string Text, string Lang, double Ms);
 
-/// <summary>Whisper on the local GPU, as a small server that starts with listening and leaves after a while.</summary>
+/// <summary>Whisper on the local GPU or CPU, as a small server that starts with listening and leaves after a while.</summary>
 public sealed class Whisper(Settings settings) : IDisposable
 {
     readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(120) }; readonly SemaphoreSlim _gate = new(1); Process? _p; int _port; long _used;
-    static string Exe => Path.Combine(Paths.Models, "bin", "whisper", "Release", "whisper-server.exe"); static string Model => Path.Combine(Paths.Models, "asr", "ggml-large-v3-turbo-q5_0.bin");
-    public static bool Installed => File.Exists(Exe) && File.Exists(Model); public bool Running => _p is { HasExited: false };
+    static string Server(string folder) => Path.Combine(Paths.Models, "bin", folder, "Release", "whisper-server.exe");
+    static string Weights(string name) => Path.Combine(Paths.Models, "asr", name);
+    static bool UseGpu => File.Exists(Server("whisper")) && File.Exists(Weights("ggml-large-v3-turbo-q5_0.bin"));
+    public static bool Installed => UseGpu || (File.Exists(Server("whisper-cpu")) && File.Exists(Weights("ggml-base.bin"))); public bool Running => _p is { HasExited: false };
     // Names the model would otherwise mishear. It is a hint to the recogniser, nothing more.
     string Hint => "ITACHI, GitHub, Blender, OBS, YouTube, thumbnail, sponsor, render, script. " + settings.Get("voice.words", "");
 
@@ -94,7 +96,10 @@ public sealed class Whisper(Settings settings) : IDisposable
         {
             _used = Environment.TickCount64; if (Running) return; if (!Installed) throw new InvalidOperationException("The local speech recogniser isn't installed.");
             var l = new TcpListener(System.Net.IPAddress.Loopback, 0); l.Start(); _port = ((System.Net.IPEndPoint)l.LocalEndpoint).Port; l.Stop();
-            var i = new ProcessStartInfo(Exe) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true, WorkingDirectory = Path.GetDirectoryName(Exe)! }; foreach (var a in new[] { "-m", Model, "--host", "127.0.0.1", "--port", _port.ToString(), "-l", "auto", "-fa", "-t", "4" }) i.ArgumentList.Add(a);
+            var gpu = UseGpu;
+            var exe = Server(gpu ? "whisper" : "whisper-cpu");
+            var model = Weights(gpu ? "ggml-large-v3-turbo-q5_0.bin" : "ggml-base.bin");
+            var i = new ProcessStartInfo(exe) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true, WorkingDirectory = Path.GetDirectoryName(exe)! }; foreach (var a in new[] { "-m", model, "--host", "127.0.0.1", "--port", _port.ToString(), "-l", "auto", gpu ? "-fa" : "-ng", "-t", "4" }) i.ArgumentList.Add(a);
             _p = Process.Start(i)!; Leash.Hold(_p); _p.ErrorDataReceived += (_, _) => { }; _p.OutputDataReceived += (_, _) => { }; _p.BeginErrorReadLine(); _p.BeginOutputReadLine(); var w = Stopwatch.StartNew();
             while (w.Elapsed < TimeSpan.FromSeconds(120)) { if (_p.HasExited) throw new InvalidOperationException("The speech recogniser stopped while starting."); try { (await _http.GetAsync($"http://127.0.0.1:{_port}/", c)).Dispose(); _ = await Once(new float[Mic.Rate], "en", c); Log.Info($"speech recogniser ready in {w.ElapsedMilliseconds} ms"); return; } catch (HttpRequestException) { await Task.Delay(60, c); } }
             Stop(); throw new TimeoutException("The speech recogniser took too long to start.");
